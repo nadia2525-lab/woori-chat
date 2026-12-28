@@ -26,6 +26,32 @@ header{padding:14px;font-weight:bold;background:#c6e3d6}
 .unread{color:#d9480f;font-weight:bold}
 #send{display:flex;gap:8px;padding:8px;background:#fff}
 textarea{flex:1;resize:none;background:#f1f4f3}
+header{display:flex;justify-content:space-between;cursor:pointer}
+.bubble{cursor:pointer}
+.bubble img{display:block;max-width:100%;max-height:260px;border-radius:8px}
+.name{cursor:pointer}
+.secret .bubble{background:#e4d9ff}
+.tag{font-size:11px;color:#6b46c1;margin-bottom:2px}
+.quote{font-size:12px;color:#5b6f67;border-left:3px solid #7fb8a0;padding-left:6px;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.mentioned .bubble{outline:3px solid #ff9f7a}
+.at{color:#1259c3;font-weight:bold}
+.gone{color:#777;font-style:italic}
+.reacts{display:flex;gap:4px;margin-top:3px;flex-wrap:wrap}
+.reacts span{background:#fff;border-radius:10px;padding:2px 7px;font-size:13px}
+.bar{padding:6px 12px;font-size:13px;background:#eef6f2;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.bar button{padding:4px 10px}
+#suggest{display:flex;gap:6px;padding:6px 8px;overflow-x:auto;background:#fff}
+#suggest button{padding:6px 10px;white-space:nowrap}
+.dots::after{content:"";animation:dots 1.2s steps(1) infinite}
+@keyframes dots{0%{content:"."}33%{content:".."}66%{content:"..."}}
+#sheet,#viewer{position:fixed;inset:0;background:#0007;display:flex}
+#sheet{align-items:flex-end}
+#panel{background:#fff;width:100%;max-height:70%;overflow-y:auto;border-radius:18px 18px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px}
+.emojis{display:flex;gap:6px;flex-wrap:wrap}
+.emojis input{width:110px;background:#f1f4f3}
+#viewer{align-items:center;justify-content:center;background:#000d}
+#viewer img{max-width:100%;max-height:100%}
+#toast{position:fixed;top:56px;left:12px;right:12px;background:#1d2b26;color:#fff;padding:12px;border-radius:12px}
 </style></head><body>
 <form id="login">
   <h2>우리톡</h2>
@@ -35,13 +61,21 @@ textarea{flex:1;resize:none;background:#f1f4f3}
   <p id="err"></p>
 </form>
 <div id="chat" hidden>
-  <header id="title">우리톡</header>
+  <header id="head"><span id="title">우리톡</span><span>👥</span></header>
   <div id="list"></div>
+  <div class="bar" id="typing" hidden><span><span id="who"></span><span class="dots"></span></span></div>
+  <div class="bar" id="mode" hidden><span id="modeText"></span><button type="button" id="cancel">✕</button></div>
+  <div id="suggest" hidden></div>
   <form id="send">
+    <button type="button" id="photo">📷</button>
+    <input type="file" id="file" accept="image/*" hidden>
     <textarea id="text" rows="1" maxlength="1000" placeholder="메시지"></textarea>
     <button>전송</button>
   </form>
 </div>
+<div id="sheet" hidden><div id="panel"></div></div>
+<div id="viewer" hidden><img id="big" alt="사진"></div>
+<div id="toast" hidden></div>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
@@ -61,6 +95,8 @@ if (!device) {
   try { localStorage.setItem("device", device); } catch (e) {}
 }
 let messages = [], members = {}, myName = "";
+let keys = null, myPub = "", plain = {}, typing = {}, offset = 0;
+let replyTo = null, secretTo = null, seenKeys = null, lastTyped = 0;
 
 $("login").onsubmit = async e => {
   e.preventDefault();
@@ -81,21 +117,105 @@ $("login").onsubmit = async e => {
   }
 };
 
+// 비밀 메시지: 개인 열쇠는 이 기기 밖으로 나가지 않음
+const ALG = {name: "ECDH", namedCurve: "P-256"};
+function idb(mode, fn) {
+  return new Promise((ok, no) => {
+    const open = indexedDB.open("woori", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("k");
+    open.onerror = () => no(open.error);
+    open.onsuccess = () => {
+      const req = fn(open.result.transaction("k", mode).objectStore("k"));
+      req.onsuccess = () => ok(req.result);
+      req.onerror = () => no(req.error);
+    };
+  });
+}
+async function loadKeys() {
+  try { keys = await idb("readonly", s => s.get(device)); } catch (e) {}
+  if (!keys) {
+    keys = await crypto.subtle.generateKey(ALG, false, ["deriveKey"]);
+    try { await idb("readwrite", s => s.put(keys, device)); } catch (e) {}
+  }
+  myPub = JSON.stringify(await crypto.subtle.exportKey("jwk", keys.publicKey));
+}
+async function shared(otherPub) {
+  const pub = await crypto.subtle.importKey("jwk", JSON.parse(otherPub), ALG, false, []);
+  return crypto.subtle.deriveKey({name: "ECDH", public: pub}, keys.privateKey,
+    {name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+}
+const b64 = buf => {
+  let t = ""; new Uint8Array(buf).forEach(c => t += String.fromCharCode(c)); return btoa(t);
+};
+const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+async function lock(body, pub) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name: "AES-GCM", iv}, await shared(pub),
+    new TextEncoder().encode(JSON.stringify(body)));
+  return {iv: b64(iv), data: b64(data)};
+}
+async function unlock(m) {
+  try {
+    const key = await shared(m.from === device ? m.rpub : m.spub);
+    const out = await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(m.iv)}, key, unb64(m.data));
+    return JSON.parse(new TextDecoder().decode(out));
+  } catch (e) { return {text: "(이 기기에서는 읽을 수 없는 비밀 메시지)"}; }
+}
+
+const visible = m => !m.to || m.to === device || m.from === device;
+const nameOf = (id, fallback) => (members[id] && members[id].name) || fallback || "알 수 없음";
+const bodyOf = m => m.deleted ? {text: "삭제된 메시지입니다"} : (m.to ? plain[m.id] || {text: "..."} : m);
+const short = b => b.img ? "사진" : String(b.text || "").slice(0, 40);
+const escapeRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const mentionsMe = text => new RegExp("@" + escapeRe(myName) + "(?![0-9A-Za-z_])").test(text || "");
+
 async function start() {
+  await loadKeys();
   const db = firebase.database(), me = db.ref("members/" + device);
   const old = (await me.get()).val();
   const now = firebase.database.ServerValue.TIMESTAMP;
-  await me.update(old ? {name: myName} : {name: myName, joined: now, read: now});
+  await me.update(old ? {name: myName, pub: myPub} : {name: myName, pub: myPub, joined: now, read: now});
   const fail = x => { $("title").textContent = "오류: " + x.code; };
   db.ref("members").on("value", s => { members = s.val() || {}; render(); }, fail);
-  db.ref("messages").limitToLast(200).on("value", s => {
-    messages = [];
-    s.forEach(c => { messages.push(c.val()); });
+  db.ref("messages").limitToLast(100).on("value", async s => {
+    const next = [];
+    s.forEach(c => { next.push({...c.val(), id: c.key}); });
+    for (const m of next)
+      if (m.to && !m.deleted && visible(m) && !plain[m.id]) plain[m.id] = await unlock(m);
+    messages = next;
+    notice();
     render();
   }, fail);
+  db.ref("typing").on("value", s => { typing = s.val() || {}; showTyping(); });
+  db.ref("typing/" + device).onDisconnect().remove();
+  db.ref(".info/serverTimeOffset").on("value", s => { offset = s.val() || 0; });
   db.ref(".info/connected").on("value", s => {
     $("title").dataset.off = s.val() ? "" : "1"; render();
   });
+  setInterval(showTyping, 1000);
+}
+
+function toast(text) {
+  $("toast").textContent = text; $("toast").hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { $("toast").hidden = true; }, 3000);
+}
+// 새 메시지 중 멘션, 비밀 메시지는 화면 위에 알려줌
+function notice() {
+  if (seenKeys) for (const m of messages) {
+    if (seenKeys.has(m.id) || m.from === device || !visible(m) || m.deleted) continue;
+    const who = nameOf(m.from, m.name);
+    if (m.to) toast("🔒 " + who + "님의 비밀 메시지");
+    else if (mentionsMe(m.text)) toast("🔔 " + who + "님이 나를 언급했어요");
+  }
+  seenKeys = new Set(messages.map(m => m.id));
+}
+function showTyping() {
+  const names = Object.entries(typing)
+    .filter(([id, t]) => id !== device && Date.now() + offset - t < 4000)
+    .map(([id]) => nameOf(id));
+  $("typing").hidden = !names.length;
+  $("who").textContent = names.join(", ") + "님이 입력 중";
 }
 
 function el(cls, text) {
@@ -104,26 +224,64 @@ function el(cls, text) {
   if (text !== undefined) e.textContent = text;   // 태그는 글자로만 표시
   return e;
 }
+function withMentions(box, text) {
+  const names = Object.values(members).map(p => p.name).sort((a, b) => b.length - a.length).map(escapeRe);
+  const parts = names.length ? String(text).split(new RegExp("(@(?:" + names.join("|") + "))")) : [String(text)];
+  parts.forEach((part, i) => {
+    if (i % 2) { const s = document.createElement("span"); s.className = "at"; s.textContent = part; box.append(s); }
+    else box.append(part);
+  });
+}
 function render() {
   if ($("chat").hidden) return;
-  const list = $("list");
+  const list = $("list"), top = list.scrollTop;
   const bottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
   list.textContent = "";
   const people = Object.entries(members);
   for (const m of messages) {
-    const mine = m.from === device, row = el(mine ? "row me" : "row");
-    if (!mine) row.append(el("name", m.name));
-    const line = el("line"), meta = el("meta");
-    const unread = people.filter(([id, p]) =>
-      id !== m.from && p.joined <= m.time && p.read < m.time).length;
+    if (!visible(m)) continue;
+    const mine = m.from === device, body = bodyOf(m), row = el(mine ? "row me" : "row");
+    if (m.to) row.classList.add("secret");
+    if (!mine && !m.deleted && mentionsMe(body.text)) row.classList.add("mentioned");
+    if (!mine) {
+      const n = el("name", nameOf(m.from, m.name));
+      n.onclick = () => personMenu(m.from, m);
+      row.append(n);
+    }
+    if (m.to) row.append(el("tag", "🔒 비밀 · " + (mine ? nameOf(m.to) + "님에게" : "나에게만")));
+    const line = el("line"), meta = el("meta"), bubble = el(m.deleted ? "bubble gone" : "bubble");
+    if (body.reply && !m.deleted) bubble.append(el("quote", body.reply.name + ": " + body.reply.text));
+    if (body.img && !m.deleted && String(body.img).startsWith("data:image/jpeg;base64,")) {
+      const img = new Image();
+      img.alt = "사진";
+      img.onload = () => { if (bottom) list.scrollTop = list.scrollHeight; };
+      img.onclick = e => { e.stopPropagation(); $("big").src = img.src; $("viewer").hidden = false; };
+      img.src = body.img;
+      bubble.append(img);
+    } else withMentions(bubble, body.text || "");
+    if (!m.deleted) bubble.onclick = () => messageMenu(m);
+    const unread = people.filter(([id, p]) => id !== m.from && (!m.to || id === m.to) &&
+      p.joined <= m.time && p.read < m.time).length;
     const time = new Date(m.time).toLocaleTimeString("ko-KR", {hour: "numeric", minute: "2-digit"});
     meta.append(el("unread", unread || ""), el("", time));
-    line.append(el("bubble", m.text), meta);
+    line.append(bubble, meta);
     row.append(line);
+    const counts = {};
+    if (!m.deleted) Object.values(m.reactions || {}).forEach(x => counts[x] = (counts[x] || 0) + 1);
+    if (Object.keys(counts).length) {
+      const box = el("reacts");
+      for (const [emoji, n] of Object.entries(counts)) {
+        const chip = document.createElement("span");
+        chip.textContent = emoji + " " + n;
+        chip.onclick = () => react(m, emoji);
+        box.append(chip);
+      }
+      row.append(box);
+    }
     list.append(row);
   }
   $("title").textContent = $("title").dataset.off ? "연결 중..." : "우리톡 (" + people.length + "명)";
-  if (bottom) list.scrollTop = list.scrollHeight;
+  list.scrollTop = bottom ? list.scrollHeight : top;
   markRead();
 }
 // 화면을 보고 있고 맨 아래에 있을 때만 읽음 처리
@@ -138,14 +296,155 @@ function markRead() {
 }
 document.addEventListener("visibilitychange", markRead);
 $("list").addEventListener("scroll", markRead);
-$("send").onsubmit = e => {
+
+function sheet(title, items) {
+  const panel = $("panel");
+  panel.textContent = "";
+  panel.append(el("name", title));
+  for (const [label, fn] of items) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = label;
+    b.onclick = () => { $("sheet").hidden = true; fn(); };
+    panel.append(b);
+  }
+  $("sheet").hidden = false;
+  return panel;
+}
+$("sheet").onclick = e => { if (e.target === $("sheet")) $("sheet").hidden = true; };
+$("viewer").onclick = () => { $("viewer").hidden = true; };
+
+function setMode() {
+  const parts = [];
+  if (secretTo) parts.push("🔒 " + nameOf(secretTo) + "님에게만 보내는 중");
+  if (replyTo) parts.push("↩ " + replyTo.name + "님에게 답장: " + replyTo.text);
+  $("mode").hidden = !parts.length;
+  $("modeText").textContent = parts.join(" / ");
+}
+$("cancel").onclick = () => { replyTo = secretTo = null; setMode(); };
+
+function reply(m) {
+  replyTo = {name: nameOf(m.from, m.name), text: short(bodyOf(m))};
+  // 비밀 메시지에 대한 답장은 항상 비밀로
+  secretTo = m.to ? (m.from === device ? m.to : m.from) : null;
+  setMode(); $("text").focus();
+}
+function mention(id) {
+  $("text").value += ($("text").value && !$("text").value.endsWith(" ") ? " " : "") + "@" + nameOf(id) + " ";
+  $("text").focus();
+}
+function secret(id) {
+  if (!members[id] || !members[id].pub) return toast("상대가 새 버전으로 한 번 들어와야 해요");
+  if (replyTo) replyTo = null;
+  secretTo = id; setMode(); $("text").focus();
+}
+function personMenu(id, m) {
+  const who = nameOf(id, m && m.name), items = [];
+  if (m && !m.deleted) items.push(["↩ " + who + "님에게 답장", () => reply(m)]);
+  items.push(["🔒 비밀 메시지", () => secret(id)], ["@ 멘션하기", () => mention(id)]);
+  sheet(who, items);
+}
+$("head").onclick = () => sheet("대화 상대", Object.keys(members)
+  .filter(id => id !== device).map(id => [nameOf(id), () => personMenu(id)]));
+
+function react(m, emoji) {
+  const ref = firebase.database().ref("messages/" + m.id + "/reactions/" + device);
+  if ((m.reactions || {})[device] === emoji) ref.remove(); else ref.set(emoji);
+}
+function messageMenu(m) {
+  const items = [["↩ 답장", () => reply(m)]];
+  if (m.from === device) items.push(["🗑 전송 취소", () => {
+    firebase.database().ref("messages/" + m.id)
+      .update({deleted: true, text: null, img: null, reply: null, data: null, iv: null, reactions: null});
+  }]);
+  const panel = sheet("메시지", items), row = el("emojis");
+  for (const emoji of ["❤️", "👍", "😂", "😮", "😢", "😡"]) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = emoji;
+    b.onclick = () => { $("sheet").hidden = true; react(m, emoji); };
+    row.append(b);
+  }
+  const other = document.createElement("input");
+  other.placeholder = "다른 이모지";
+  other.oninput = () => {
+    const first = window.Intl && Intl.Segmenter
+      ? [...new Intl.Segmenter().segment(other.value)][0].segment : Array.from(other.value)[0];
+    if (first && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first)) {
+      $("sheet").hidden = true; react(m, first);
+    }
+  };
+  row.append(other);
+  panel.insertBefore(row, panel.children[1]);
+}
+
+async function post(content) {
+  const db = firebase.database(), to = secretTo, quote = replyTo;
+  const msg = {from: device, name: myName, time: firebase.database.ServerValue.TIMESTAMP};
+  const body = quote ? {...content, reply: quote} : content;
+  if (to) {
+    const rpub = members[to].pub;
+    Object.assign(msg, {to, spub: myPub, rpub}, await lock(body, rpub));
+  } else Object.assign(msg, body);
+  replyTo = null; setMode();   // 비밀 모드는 ✕를 누를 때까지 유지
+  db.ref("typing/" + device).remove();
+  lastTyped = 0;
+  $("list").scrollTop = $("list").scrollHeight;
+  await db.ref("messages").push(msg);
+}
+$("send").onsubmit = async e => {
   e.preventDefault();
   const text = $("text").value.trim();
   if (!text) return;
-  $("text").value = "";
-  $("list").scrollTop = $("list").scrollHeight;
-  firebase.database().ref("messages").push({
-    from: device, name: myName, text, time: firebase.database.ServerValue.TIMESTAMP
-  }).catch(x => { $("text").value = text; $("title").textContent = "전송 실패: " + x.code; });
+  $("text").value = ""; $("suggest").hidden = true;
+  try { await post({text}); }
+  catch (x) { $("text").value = text; toast("전송 실패: " + (x.code || x.message)); }
+};
+$("text").oninput = () => {
+  const value = $("text").value, box = $("suggest");
+  if (!secretTo && value && Date.now() - lastTyped > 2000) {
+    lastTyped = Date.now();
+    firebase.database().ref("typing/" + device).set(firebase.database.ServerValue.TIMESTAMP);
+  }
+  if (!value) { lastTyped = 0; firebase.database().ref("typing/" + device).remove(); }
+  const at = value.match(/@([^@\s]*)$/);
+  box.textContent = "";
+  if (at) for (const [id, p] of Object.entries(members)) {
+    if (id === device || !p.name.startsWith(at[1])) continue;
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = "@" + p.name;
+    b.onclick = () => {
+      $("text").value = value.slice(0, at.index) + "@" + p.name + " ";
+      box.hidden = true; $("text").focus();
+    };
+    box.append(b);
+  }
+  box.hidden = !box.children.length;
+};
+// 사진은 작게 줄여서 보냄
+async function shrink(file) {
+  const img = new Image(), url = URL.createObjectURL(file);
+  img.src = url;
+  await img.decode();
+  let size = 900, out;
+  do {
+    const scale = Math.min(1, size / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.width * scale));
+    c.height = Math.max(1, Math.round(img.height * scale));
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    out = c.toDataURL("image/jpeg", 0.7);
+    size *= 0.8;
+  } while (out.length > 200000);
+  URL.revokeObjectURL(url);
+  return out;
+}
+$("photo").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  $("file").value = "";
+  if (!file) return;
+  try { toast("사진 보내는 중..."); await post({img: await shrink(file)}); }
+  catch (x) { toast("사진을 보낼 수 없어요"); }
 };
 </script></body></html>

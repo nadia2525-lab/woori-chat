@@ -52,21 +52,33 @@ header{display:flex;justify-content:space-between;cursor:pointer}
 #viewer{align-items:center;justify-content:center;background:#000d}
 #viewer img{max-width:100%;max-height:100%}
 #toast{position:fixed;top:56px;left:12px;right:12px;background:#1d2b26;color:#fff;padding:12px;border-radius:12px}
+.card{min-width:220px;display:flex;flex-direction:column;gap:6px;white-space:normal}
+.card button{background:#f1f4f3;text-align:left;padding:9px}
+.card button.on{background:#ff9f7a}
+.card svg{width:100%;height:auto}
+.icons{display:flex;gap:14px}
+#notice{cursor:pointer;justify-content:flex-start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#panel input,#panel textarea{background:#f1f4f3;flex:none}
+#panel>*{flex-shrink:0}
+.item{border:1px solid #dde5e1;border-radius:10px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere}
 </style></head><body>
 <form id="login">
   <h2>우리톡</h2>
   <input id="name" placeholder="이름(별명)" maxlength="12" required>
-  <input id="pw" type="password" inputmode="numeric" placeholder="비밀번호" required>
+  <input id="pw" type="password" inputmode="numeric" placeholder="방 비밀번호" required>
+  <input id="mine" type="password" minlength="6" placeholder="나만의 비번(6자 이상)" required>
   <button>들어가기</button>
   <p id="err"></p>
 </form>
 <div id="chat" hidden>
-  <header id="head"><span id="title">우리톡</span><span>👥</span></header>
+  <header id="head"><span id="title">우리톡</span><span class="icons"><span id="notices">📢</span><span>👥</span></span></header>
+  <div class="bar" id="notice" hidden></div>
   <div id="list"></div>
   <div class="bar" id="typing" hidden><span><span id="who"></span><span class="dots"></span></span></div>
   <div class="bar" id="mode" hidden><span id="modeText"></span><button type="button" id="cancel">✕</button></div>
   <div id="suggest" hidden></div>
   <form id="send">
+    <button type="button" id="plus">＋</button>
     <button type="button" id="photo">📷</button>
     <input type="file" id="file" accept="image/*" hidden>
     <textarea id="text" rows="1" maxlength="1000" placeholder="메시지"></textarea>
@@ -88,15 +100,12 @@ firebase.initializeApp({
   projectId: "woori-chat-48a30",
   appId: "1:495715685275:web:31804fea6f5cfd887a873e"
 });
-let device = "";
-try { device = localStorage.getItem("device") || ""; } catch (e) {}
-if (!device) {
-  device = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-  try { localStorage.setItem("device", device); } catch (e) {}
-}
+let device = "";   // 로그인한 계정 번호
 let messages = [], members = {}, myName = "";
 let keys = null, myPub = "", plain = {}, typing = {}, offset = 0;
 let replyTo = null, secretTo = null, seenKeys = null, lastTyped = 0;
+let notices = [], pageRefresh = null;
+const opened = new Set();
 
 $("login").onsubmit = async e => {
   e.preventDefault();
@@ -106,39 +115,20 @@ $("login").onsubmit = async e => {
     await auth.setPersistence(firebase.auth.Auth.Persistence.NONE);
     await auth.signInWithEmailAndPassword("room@woori.chat", $("pw").value + "-woori");
     myName = $("name").value.trim().slice(0, 12) || "익명";
-    await start();
+    if (!await start($("mine").value)) { $("err").textContent = ""; return; }
     $("login").hidden = true; $("chat").hidden = false;
     render();
   } catch (x) {
     const code = x.code || x.message;
     $("err").textContent =
+      code === "mine" ? "나만의 비번이 틀렸거나 이미 쓰는 별명이에요" :
       code === "auth/too-many-requests" ? "너무 많이 틀렸어요. 잠시 뒤에 다시" :
       /credential|wrong-password/i.test(code) ? "비밀번호가 틀렸어요" : "오류: " + code;
   }
 };
 
-// 비밀 메시지: 개인 열쇠는 이 기기 밖으로 나가지 않음
+// 비밀 메시지: 개인 열쇠는 나만의 비번으로 잠근 상태로만 저장
 const ALG = {name: "ECDH", namedCurve: "P-256"};
-function idb(mode, fn) {
-  return new Promise((ok, no) => {
-    const open = indexedDB.open("woori", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("k");
-    open.onerror = () => no(open.error);
-    open.onsuccess = () => {
-      const req = fn(open.result.transaction("k", mode).objectStore("k"));
-      req.onsuccess = () => ok(req.result);
-      req.onerror = () => no(req.error);
-    };
-  });
-}
-async function loadKeys() {
-  try { keys = await idb("readonly", s => s.get(device)); } catch (e) {}
-  if (!keys) {
-    keys = await crypto.subtle.generateKey(ALG, false, ["deriveKey"]);
-    try { await idb("readwrite", s => s.put(keys, device)); } catch (e) {}
-  }
-  myPub = JSON.stringify(await crypto.subtle.exportKey("jwk", keys.publicKey));
-}
 async function shared(otherPub) {
   const pub = await crypto.subtle.importKey("jwk", JSON.parse(otherPub), ALG, false, []);
   return crypto.subtle.deriveKey({name: "ECDH", public: pub}, keys.privateKey,
@@ -165,19 +155,51 @@ async function unlock(m) {
 const visible = m => !m.to || m.to === device || m.from === device;
 const nameOf = (id, fallback) => (members[id] && members[id].name) || fallback || "알 수 없음";
 const bodyOf = m => m.deleted ? {text: "삭제된 메시지입니다"} : (m.to ? plain[m.id] || {text: "..."} : m);
-const short = b => b.img ? "사진" : String(b.text || "").slice(0, 40);
+const short = b => b.img ? "사진" : b.poll ? "투표: " + b.poll.title : b.ladder ? "사다리타기" : String(b.text || "").slice(0, 40);
 const escapeRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const mentionsMe = text => new RegExp("@" + escapeRe(myName) + "(?![0-9A-Za-z_])").test(text || "");
 
-async function start() {
-  await loadKeys();
-  const db = firebase.database(), me = db.ref("members/" + device);
+async function start(mine) {
+  const db = firebase.database(), enc = new TextEncoder();
+  const nameKey = Array.from(enc.encode(myName), c => c.toString(16).padStart(2, "0")).join("");
+  const ref = db.ref("accounts/" + nameKey);
+  let acc = (await ref.get()).val();
+  if (!acc && !confirm("처음 보는 별명이에요. 「" + myName + "」 계정을 새로 만들까요?\n나만의 비번은 잊으면 되찾을 수 없어요.")) return false;
+  const salt = acc ? unb64(acc.salt) : crypto.getRandomValues(new Uint8Array(16));
+  const base = await crypto.subtle.importKey("raw", enc.encode(mine), "PBKDF2", false, ["deriveKey"]);
+  const wrap = await crypto.subtle.deriveKey({name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256"},
+    base, {name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+  let secretJwk;
+  if (acc) {
+    try {
+      secretJwk = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt(
+        {name: "AES-GCM", iv: unb64(acc.iv)}, wrap, unb64(acc.data))));
+    } catch (e) { throw new Error("mine"); }
+  } else {
+    const pair = await crypto.subtle.generateKey(ALG, true, ["deriveKey"]);
+    secretJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({name: "AES-GCM", iv}, wrap, enc.encode(JSON.stringify(secretJwk)));
+    acc = {id: "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      salt: b64(salt), iv: b64(iv), data: b64(data),
+      pub: JSON.stringify(await crypto.subtle.exportKey("jwk", pair.publicKey))};
+    await ref.set(acc);
+  }
+  keys = {privateKey: await crypto.subtle.importKey("jwk", secretJwk, ALG, false, ["deriveKey"])};
+  device = acc.id; myPub = acc.pub; $("mine").value = "";
+  const me = db.ref("members/" + device);
   const old = (await me.get()).val();
   const now = firebase.database.ServerValue.TIMESTAMP;
-  await me.update(old ? {name: myName, pub: myPub} : {name: myName, pub: myPub, joined: now, read: now});
+  db.ref(".info/serverTimeOffset").on("value", s => { offset = s.val() || 0; });
+  const info = {name: myName, pub: myPub, acct: true};
+  await me.update(old ? info : {...info, joined: now, read: now});
   const fail = x => { $("title").textContent = "오류: " + x.code; };
-  db.ref("members").on("value", s => { members = s.val() || {}; render(); }, fail);
-  db.ref("messages").limitToLast(100).on("value", async s => {
+  db.ref("members").on("value", s => {
+    // 예전 버전에서 들어온 기록은 인원에서 제외
+    members = Object.fromEntries(Object.entries(s.val() || {}).filter(([, p]) => p.acct));
+    render();
+  }, fail);
+  db.ref("messages").orderByChild("time").limitToLast(200).on("value", async s => {
     const next = [];
     s.forEach(c => { next.push({...c.val(), id: c.key}); });
     for (const m of next)
@@ -188,12 +210,24 @@ async function start() {
   }, fail);
   db.ref("typing").on("value", s => { typing = s.val() || {}; showTyping(); });
   db.ref("typing/" + device).onDisconnect().remove();
-  db.ref(".info/serverTimeOffset").on("value", s => { offset = s.val() || 0; });
+  db.ref("notices").on("value", s => {
+    notices = [];
+    s.forEach(c => { notices.push({...c.val(), id: c.key}); });
+    showNotice();
+    if (pageRefresh) pageRefresh();
+  }, fail);
   db.ref(".info/connected").on("value", s => {
     $("title").dataset.off = s.val() ? "" : "1"; render();
   });
-  setInterval(showTyping, 1000);
+  setInterval(() => {
+    showTyping();
+    if (messages.some(m => m.scheduled && !shown.has(m.id) && m.time <= serverNow())) { notice(); render(); }
+  }, 1000);
+  return true;
 }
+const serverNow = () => Date.now() + offset;
+const shown = new Set();   // 화면에 공개된 예약 메시지
+const waiting = m => m.scheduled && m.time > serverNow();
 
 function toast(text) {
   $("toast").textContent = text; $("toast").hidden = false;
@@ -203,12 +237,12 @@ function toast(text) {
 // 새 메시지 중 멘션, 비밀 메시지는 화면 위에 알려줌
 function notice() {
   if (seenKeys) for (const m of messages) {
-    if (seenKeys.has(m.id) || m.from === device || !visible(m) || m.deleted) continue;
+    if (seenKeys.has(m.id) || m.from === device || !visible(m) || m.deleted || waiting(m)) continue;
     const who = nameOf(m.from, m.name);
     if (m.to) toast("🔒 " + who + "님의 비밀 메시지");
     else if (mentionsMe(m.text)) toast("🔔 " + who + "님이 나를 언급했어요");
   }
-  seenKeys = new Set(messages.map(m => m.id));
+  seenKeys = new Set(messages.filter(m => !waiting(m)).map(m => m.id));
 }
 function showTyping() {
   const names = Object.entries(typing)
@@ -239,7 +273,8 @@ function render() {
   list.textContent = "";
   const people = Object.entries(members);
   for (const m of messages) {
-    if (!visible(m)) continue;
+    if (!visible(m) || (waiting(m) && m.from !== device)) continue;
+    if (m.scheduled && !waiting(m)) shown.add(m.id);
     const mine = m.from === device, body = bodyOf(m), row = el(mine ? "row me" : "row");
     if (m.to) row.classList.add("secret");
     if (!mine && !m.deleted && mentionsMe(body.text)) row.classList.add("mentioned");
@@ -258,9 +293,12 @@ function render() {
       img.onclick = e => { e.stopPropagation(); $("big").src = img.src; $("viewer").hidden = false; };
       img.src = body.img;
       bubble.append(img);
-    } else withMentions(bubble, body.text || "");
+    } else if (body.poll && !m.deleted) bubble.append(pollCard(m));
+    else if (body.ladder && !m.deleted) bubble.append(ladderCard(m));
+    else withMentions(bubble, body.text || "");
+    if (waiting(m)) row.append(el("tag", "⏰ " + new Date(m.time).toLocaleString("ko-KR") + " 예약 (눌러서 취소)"));
     if (!m.deleted) bubble.onclick = () => messageMenu(m);
-    const unread = people.filter(([id, p]) => id !== m.from && (!m.to || id === m.to) &&
+    const unread = waiting(m) ? 0 : people.filter(([id, p]) => id !== m.from && (!m.to || id === m.to) &&
       p.joined <= m.time && p.read < m.time).length;
     const time = new Date(m.time).toLocaleTimeString("ko-KR", {hour: "numeric", minute: "2-digit"});
     meta.append(el("unread", unread || ""), el("", time));
@@ -286,7 +324,8 @@ function render() {
 }
 // 화면을 보고 있고 맨 아래에 있을 때만 읽음 처리
 function markRead() {
-  const list = $("list"), last = messages[messages.length - 1], me = members[device];
+  const list = $("list"), me = members[device];
+  const last = messages.filter(m => !waiting(m)).pop();
   if (!last || !me || document.hidden) return;
   if (list.scrollHeight - list.scrollTop - list.clientHeight >= 60) return;
   if (me.read < last.time) {
@@ -298,6 +337,7 @@ document.addEventListener("visibilitychange", markRead);
 $("list").addEventListener("scroll", markRead);
 
 function sheet(title, items) {
+  pageRefresh = null;
   const panel = $("panel");
   panel.textContent = "";
   panel.append(el("name", title));
@@ -346,21 +386,16 @@ function personMenu(id, m) {
 $("head").onclick = () => sheet("대화 상대", Object.keys(members)
   .filter(id => id !== device).map(id => [nameOf(id), () => personMenu(id)]));
 
-function react(m, emoji) {
-  const ref = firebase.database().ref("messages/" + m.id + "/reactions/" + device);
+function react(m, emoji, root = "messages") {
+  const ref = firebase.database().ref(root + "/" + m.id + "/reactions/" + device);
   if ((m.reactions || {})[device] === emoji) ref.remove(); else ref.set(emoji);
 }
-function messageMenu(m) {
-  const items = [["↩ 답장", () => reply(m)]];
-  if (m.from === device) items.push(["🗑 전송 취소", () => {
-    firebase.database().ref("messages/" + m.id)
-      .update({deleted: true, text: null, img: null, reply: null, data: null, iv: null, reactions: null});
-  }]);
-  const panel = sheet("메시지", items), row = el("emojis");
+function addEmojis(panel, m, root) {
+  const row = el("emojis");
   for (const emoji of ["❤️", "👍", "😂", "😮", "😢", "😡"]) {
     const b = document.createElement("button");
     b.type = "button"; b.textContent = emoji;
-    b.onclick = () => { $("sheet").hidden = true; react(m, emoji); };
+    b.onclick = () => { $("sheet").hidden = true; react(m, emoji, root); };
     row.append(b);
   }
   const other = document.createElement("input");
@@ -369,16 +404,27 @@ function messageMenu(m) {
     const first = window.Intl && Intl.Segmenter
       ? [...new Intl.Segmenter().segment(other.value)][0].segment : Array.from(other.value)[0];
     if (first && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first)) {
-      $("sheet").hidden = true; react(m, first);
+      $("sheet").hidden = true; react(m, first, root);
     }
   };
   row.append(other);
   panel.insertBefore(row, panel.children[1]);
 }
+function messageMenu(m) {
+  if (waiting(m)) return sheet("예약 메시지", [["예약 취소",
+    () => firebase.database().ref("messages/" + m.id).remove()]]);
+  const items = [["↩ 답장", () => reply(m)]];
+  if (m.from === device) items.push(["🗑 전송 취소", () => {
+    firebase.database().ref("messages/" + m.id)
+      .update({deleted: true, poll: null, ladder: null, votes: null, text: null, img: null, reply: null, data: null, iv: null, reactions: null});
+  }]);
+  addEmojis(sheet("메시지", items), m, "messages");
+}
 
-async function post(content) {
+async function post(content, at) {
   const db = firebase.database(), to = secretTo, quote = replyTo;
-  const msg = {from: device, name: myName, time: firebase.database.ServerValue.TIMESTAMP};
+  const msg = {from: device, name: myName, time: at || firebase.database.ServerValue.TIMESTAMP};
+  if (at) msg.scheduled = true;
   const body = quote ? {...content, reply: quote} : content;
   if (to) {
     const rpub = members[to].pub;
@@ -447,4 +493,197 @@ $("file").onchange = async () => {
   try { toast("사진 보내는 중..."); await post({img: await shrink(file)}); }
   catch (x) { toast("사진을 보낼 수 없어요"); }
 };
+// ---------- 투표, 사다리, 예약, 공지 ----------
+function button(text, fn) {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = text; b.onclick = fn;
+  return b;
+}
+function field(panel, placeholder, type, value) {
+  const i = document.createElement(type === "area" ? "textarea" : "input");
+  if (type && type !== "area") i.type = type;
+  i.placeholder = placeholder; if (value) i.value = value;
+  panel.append(i);
+  return i;
+}
+function form(title) { pageRefresh = null; return sheet(title, []); }
+const lines = t => t.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
+function pushPublic(extra) {
+  $("sheet").hidden = true;
+  $("list").scrollTop = $("list").scrollHeight;
+  firebase.database().ref("messages").push({from: device, name: myName,
+    time: firebase.database.ServerValue.TIMESTAMP, ...extra}).catch(x => toast("실패: " + x.code));
+}
+function newPoll() {
+  const p = form("투표 만들기 (모두에게 공개)");
+  const title = field(p, "투표 제목");
+  const opts = field(p, "항목을 한 줄에 하나씩", "area");
+  opts.rows = 4;
+  const label = document.createElement("label"), multi = document.createElement("input");
+  multi.type = "checkbox"; label.append(multi, " 여러 개 선택 가능"); p.append(label);
+  p.append(button("올리기", () => {
+    const options = lines(opts.value).slice(0, 10);
+    if (!title.value.trim() || options.length < 2) return toast("제목과 항목 2개 이상을 적어주세요");
+    pushPublic({poll: {title: title.value.trim(), options, multi: multi.checked}});
+  }));
+}
+function pollCard(m) {
+  const card = el("card"), votes = m.votes || {}, mine = String(votes[device] || "").split(",").filter(Boolean);
+  card.onclick = e => { if (e.target.tagName === "BUTTON") e.stopPropagation(); };
+  card.append(el("", "📊 " + m.poll.title + (m.closed ? " (마감)" : "")));
+  m.poll.options.forEach((option, i) => {
+    const who = Object.keys(votes).filter(id => String(votes[id]).split(",").includes(String(i)));
+    const b = button(option + "  " + who.length + "표" + (who.length ? " · " + who.map(id => nameOf(id)).join(", ") : ""), () => {
+      let next = mine.includes(String(i)) ? mine.filter(x => x !== String(i))
+        : m.poll.multi ? [...mine, String(i)] : [String(i)];
+      const ref = firebase.database().ref("messages/" + m.id + "/votes/" + device);
+      if (next.length) ref.set(next.join(",")); else ref.remove();
+    });
+    if (mine.includes(String(i))) b.className = "on";
+    b.disabled = !!m.closed;
+    card.append(b);
+  });
+  if (m.from === device && !m.closed)
+    card.append(button("투표 마감", () => firebase.database().ref("messages/" + m.id + "/closed").set(true)));
+  return card;
+}
+function newLadder() {
+  const p = form("사다리타기");
+  const count = field(p, "사람 수 (2~8)", "number");
+  const box = el("card"); p.append(box);
+  const win = field(p, "당첨자 수", "number");
+  let inputs = [];
+  count.oninput = () => {
+    const n = Math.min(8, Math.floor(+count.value) || 0);
+    const old = inputs.map(i => i.value);
+    box.textContent = "";
+    inputs = [];
+    for (let i = 0; i < n; i++) inputs.push(field(box, "이름 " + (i + 1), "text", old[i]));
+  };
+  p.append(button("사다리 만들기", () => {
+    const names = inputs.map(i => i.value.trim()), w = Math.floor(+win.value);
+    const n = names.length;
+    if (n < 2 || names.some(x => !x)) return toast("2명 이상의 이름을 모두 적어주세요");
+    if (!(w >= 1 && w < n)) return toast("당첨자 수는 1 이상, 사람 수보다 적게");
+    const prizes = names.map((_, i) => i < w ? "당첨" : "꽝");
+    for (let i = n - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [prizes[i], prizes[j]] = [prizes[j], prizes[i]];
+    }
+    // 각 줄은 "0101" 모양: 1이면 그 칸과 오른쪽 칸을 잇는 가로줄
+    let rungs;
+    do {
+      rungs = Array.from({length: 10}, () => {
+        const row = Array(n - 1).fill("0");
+        for (let i = 0; i < n - 1; i++) if (row[i - 1] !== "1" && Math.random() < 0.4) row[i] = "1";
+        return row.join("");
+      });
+    } while (Array.from({length: n - 1}, (_, i) => i).some(i => !rungs.some(r => r[i] === "1")));
+    pushPublic({ladder: {names, prizes, rungs}});
+  }));
+}
+function ladderCard(m) {
+  const {names, prizes, rungs} = m.ladder, n = names.length, open = opened.has(m.id);
+  const card = el("card"), W = n * 60, H = 250;
+  const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const x = i => i * 60 + 30, y = i => 40 + i * 16;
+  const add = (tag, attrs, text) => {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text) e.textContent = text;
+    svg.append(e);
+  };
+  names.forEach((name, i) => add("text", {x: x(i), y: 16, "text-anchor": "middle", "font-size": 12}, name.slice(0, 5)));
+  if (open) {
+    names.forEach((_, i) => add("line", {x1: x(i), y1: 26, x2: x(i), y2: 215, stroke: "#333", "stroke-width": 2}));
+    rungs.forEach((row, k) => [...row].forEach((c, i) => {
+      if (c === "1") add("line", {x1: x(i), y1: y(k), x2: x(i + 1), y2: y(k), stroke: "#333", "stroke-width": 2});
+    }));
+    prizes.forEach((t, i) => add("text", {x: x(i), y: 235, "text-anchor": "middle", "font-size": 13}, t));
+  } else {
+    add("rect", {x: 5, y: 28, width: W - 10, height: 215, rx: 12, fill: "#c6e3d6"});
+    add("text", {x: W / 2, y: 140, "text-anchor": "middle", "font-size": 30}, "?");
+  }
+  card.append(el("", "🪜 사다리타기"), svg);
+  if (open) names.forEach((name, i) => {
+    let col = i;
+    for (const row of rungs) {
+      if (row[col] === "1") col++;
+      else if (row[col - 1] === "1") col--;
+    }
+    card.append(el("", name + " → " + prizes[col]));
+  });
+  else card.append(button("결과 공개", e => { e.stopPropagation(); opened.add(m.id); render(); }));
+  return card;
+}
+function schedule() {
+  const text = $("text").value.trim();
+  const p = form("예약 메시지" + (secretTo ? " (🔒 " + nameOf(secretTo) + "님에게)" : ""));
+  const body = field(p, "보낼 내용", "area", text);
+  const when = field(p, "", "datetime-local");
+  p.append(button("예약하기", async () => {
+    const at = new Date(when.value).getTime();
+    if (!body.value.trim() || !(at > serverNow())) return toast("내용과 미래 시간을 적어주세요");
+    $("sheet").hidden = true; $("text").value = "";
+    try { await post({text: body.value.trim()}, at); toast("예약했어요"); }
+    catch (x) { toast("예약 실패"); }
+  }));
+}
+function showNotice() {
+  const last = notices[notices.length - 1];
+  $("notice").hidden = !last;
+  if (last) $("notice").textContent = "📢 " + last.text;
+}
+function newNotice() {
+  const p = form("공지 등록");
+  const text = field(p, "공지 내용", "area");
+  p.append(button("등록", () => {
+    if (!text.value.trim()) return;
+    $("sheet").hidden = true;
+    firebase.database().ref("notices").push({from: device, name: myName, text: text.value.trim(),
+      time: firebase.database.ServerValue.TIMESTAMP}).catch(x => toast("실패: " + x.code));
+  }));
+}
+function noticeList() {
+  const p = form("공지");
+  p.append(button("＋ 새 공지", newNotice));
+  for (const n of [...notices].reverse())
+    p.append(button(n.text.slice(0, 30), () => noticePage(n.id)));
+}
+function noticePage(id) {
+  const p = form("공지"), body = el("card");
+  p.append(body);
+  const input = field(p, "댓글 달기");
+  p.append(button("댓글 올리기", () => {
+    if (!input.value.trim()) return;
+    firebase.database().ref("notices/" + id + "/comments").push({from: device, text: input.value.trim()});
+    input.value = "";
+  }));
+  pageRefresh = () => {
+    const n = notices.find(x => x.id === id);
+    body.textContent = "";
+    if (!n) { body.append(el("", "삭제된 공지예요")); return; }
+    body.append(el("item", nameOf(n.from, n.name) + "\n" + n.text));
+    const counts = {};
+    Object.values(n.reactions || {}).forEach(e => counts[e] = (counts[e] || 0) + 1);
+    const row = el("emojis");
+    for (const e in counts) row.append(button(e + " " + counts[e], () => react(n, e, "notices")));
+    row.append(button("공감하기", () => {
+      pageRefresh = null;
+      addEmojis(sheet("공지에 공감", [["돌아가기", () => noticePage(id)]]), n, "notices");
+    }));
+    if (n.from === device) row.append(button("공지 삭제", () => {
+      $("sheet").hidden = true;
+      firebase.database().ref("notices/" + id).remove();
+    }));
+    body.append(row);
+    for (const c of Object.values(n.comments || {})) body.append(el("item", nameOf(c.from) + ": " + c.text));
+  };
+  pageRefresh();
+}
+$("notices").onclick = e => { e.stopPropagation(); noticeList(); };
+$("notice").onclick = () => noticePage(notices[notices.length - 1].id);
+$("plus").onclick = () => sheet("추가", [["📢 공지", newNotice], ["📊 투표", newPoll],
+  ["🪜 사다리타기", newLadder], ["⏰ 예약 메시지", schedule]]);
 </script></body></html>
